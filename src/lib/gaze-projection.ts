@@ -51,6 +51,16 @@ export interface VideoParams {
   gazeOffsetY?: number // pixels, default 0
 }
 
+/**
+ * Per-wearer gaze bias: a small rotation of the gaze ray in the Neon scene
+ * camera frame, applied before the mount rotation. Positive pitch moves gaze
+ * up; positive yaw moves it right.
+ */
+export interface GazeBias {
+  pitchDeg: number
+  yawDeg: number
+}
+
 /** A built projector — construct once, reuse for all samples in a recording */
 export interface Projector {
   mountQuat: quat
@@ -60,6 +70,8 @@ export interface Projector {
   videoHeight: number
   gazeOffsetX: number
   gazeOffsetY: number
+  /** Gaze bias rotation in the Neon scene camera frame (identity if none). */
+  biasQuat: quat
 }
 
 /** Result of projecting a single gaze sample */
@@ -105,7 +117,7 @@ const toRad = (deg: number): number => (deg * Math.PI) / 180
  *   azimuth positive        → rightward
  *   elevation positive      → upward
  */
-function azElToRayScene(azimuthDeg: number, elevationDeg: number): vec3 {
+export function azElToRayScene(azimuthDeg: number, elevationDeg: number): vec3 {
   // Convert to standard spherical coordinates
   const elRad = toRad(elevationDeg) + Math.PI / 2 // elevation=0 → equator
   const azRad = -toRad(azimuthDeg) + Math.PI / 2 // flip azimuth convention
@@ -187,22 +199,42 @@ function projectRayToFrame(
  *   persistent data path. Load it however suits your app (fetch, FileReader, etc.)
  * @param videoParams - resolution and FOV of your Quest 3 recording
  */
+/** Unity Euler angles (degrees) to a quaternion, as Quaternion.Euler does. */
+export function unityEulerToQuat(x: number, y: number, z: number): quat {
+  // Unity's Quaternion.Euler rotates about z, then x, then y, so q = qy * qx * qz.
+  // gl-matrix calls that order 'yxz'; its default ('zyx') gives a different
+  // rotation whenever two angles are non-zero.
+  return quat.fromEuler(quat.create(), x, y, z, 'yxz')
+}
+
+/** Gaze bias to a quaternion in the Neon scene camera frame (x right, y down, z forward). */
+export function gazeBiasToQuat(bias?: GazeBias | null): quat {
+  if (!bias) {
+    return quat.create()
+  }
+  // R = Ry(yaw) * Rx(pitch). Rx(+pitch) turns +z towards -y (up in the image).
+  return quat.fromEuler(quat.create(), bias.pitchDeg, bias.yawDeg, 0, 'yxz')
+}
+
+/** Copy of a projector with a different gaze bias. */
+export function withGazeBias(
+  projector: Projector,
+  bias?: GazeBias | null,
+): Projector {
+  return { ...projector, biasQuat: gazeBiasToQuat(bias) }
+}
+
 export function buildProjector(
   configJson: NeonXRConfig,
   videoParams: VideoParams,
   intrinsics?: CameraIntrinsics,
+  bias?: GazeBias | null,
 ): Projector {
   const { videoWidth, videoHeight, fovHorizontalDeg } = videoParams
 
+  // config.json stores the mount rotation as Unity Euler angles in degrees.
   const r = configJson.sensorCalibration.offset.rotation
-  // config.json stores rotation as Euler angles in degrees (x=pitch, y=yaw, z=roll)
-  // Unity's default Euler order is ZXY (applied as: roll first, then pitch, then yaw)
-  // // quat.fromEuler expects (out, x_deg, y_deg, z_deg) and uses ZXY order internally
-  // If ZXY (default Unity) doesn't look right, try:
-  // quat.fromEuler(mountQuat, r.y, r.x, r.z); // swap pitch/yaw if off
-  const mountQuat = quat.create()
-  console.log('rebuilding projector')
-  quat.fromEuler(mountQuat, r.x, r.y, r.z) // standard order, no sign changes
+  const mountQuat = unityEulerToQuat(r.x, r.y, r.z)
 
   // Extract position offset — stored in metres in config.json
   const p = configJson.sensorCalibration.offset.position
@@ -223,6 +255,7 @@ export function buildProjector(
     videoHeight,
     gazeOffsetX: videoParams.gazeOffsetX || 0,
     gazeOffsetY: videoParams.gazeOffsetY || 0,
+    biasQuat: gazeBiasToQuat(bias),
   }
 }
 
@@ -306,8 +339,19 @@ export function projectGazeSample(
   azimuthDeg: number,
   elevationDeg: number,
 ): GazeProjectionResult {
-  const rayScene = azElToRayScene(azimuthDeg, elevationDeg)
-  const rayQuest = rotateRayToQuestSpace(rayScene, projector.mountQuat)
+  return projectSceneRay(projector, azElToRayScene(azimuthDeg, elevationDeg))
+}
+
+/**
+ * Project a gaze ray given in the Neon scene camera frame (x right, y down,
+ * z forward). Applies the projector's gaze bias, then the mount rotation.
+ */
+export function projectSceneRay(
+  projector: Projector,
+  rayScene: vec3,
+): GazeProjectionResult {
+  const biased = vec3.transformQuat(vec3.create(), rayScene, projector.biasQuat)
+  const rayQuest = rotateRayToQuestSpace(biased, projector.mountQuat)
   return projectRayToFrame(
     rayQuest,
     projector.mountPosition,

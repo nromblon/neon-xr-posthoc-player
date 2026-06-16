@@ -5,6 +5,7 @@ import { useIntlayer } from 'react-intlayer'
 import Color from 'color'
 import {
   BookXIcon,
+  CrosshairIcon,
   FileUpIcon,
   HistoryIcon,
   SaveIcon,
@@ -13,7 +14,9 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { FolderPickEntry } from '@/components/ui/folder-picker'
+import type { AutoCalibration } from '@/lib/auto-calibration'
 import type { AdjustmentsConfigFile } from '@/lib/config-file'
+import type { GazeBiasPoint, GazeBiasSolution } from '@/lib/gaze-bias'
 import type { FrustumCalibrationFile } from '@/lib/frustum-calibration'
 import type { VideoExportState } from '@/lib/video-export'
 import { FolderPicker } from '@/components/ui/folder-picker'
@@ -43,6 +46,12 @@ import {
   saveUploadedFrustumCalibration,
 } from '@/lib/frustum-calibration'
 import { PRESET_FRUSTUM_CALIBRATIONS } from '@/data/frustum-calibrations'
+import {
+  AUTO_CALIBRATION_FILE_NAME,
+  gazeTimeScale,
+  intrinsicsMatch,
+  parseAutoCalibration,
+} from '@/lib/auto-calibration'
 import {
   Empty,
   EmptyDescription,
@@ -76,6 +85,10 @@ export const Route = createFileRoute('/')({ component: App })
 const DEFAULT_FRAME_DURATION_MS = 1000 / 30
 // Sentinel select value for the "no calibration / FOV-derived intrinsics" option.
 const FOV_ESTIMATE_VALUE = '__fov_estimate__'
+
+/** One decimal, without a "-0.0" for small negative angles. */
+const formatDegrees = (value: number) =>
+  (Math.abs(value) < 0.05 ? 0 : value).toFixed(1)
 const SCENE_VIDEO_EXTENSIONS = new Set([
   'mp4',
   'mov',
@@ -93,6 +106,22 @@ function App() {
   const [gazeOffset2d, setGazeOffset2d] = React.useState({ x: 0, y: 0 })
   const [adjustmentsConfigFile, setAdjustmentsConfigFile] =
     React.useState<File | null>(null)
+  // Auto-calibration (auto-calibration.json from autocal.py).
+  const [autoCalibration, setAutoCalibration] =
+    React.useState<AutoCalibration | null>(null)
+  const [isAutoCalibrationEnabled, setIsAutoCalibrationEnabled] =
+    React.useState(true)
+  const [autoCalibrationFile, setAutoCalibrationFile] =
+    React.useState<File | null>(null)
+  const autoCalibrationInputRef = useRef<HTMLInputElement | null>(null)
+  // Gaze start time from adjustments or the UI, restored when auto-calibration
+  // is turned off.
+  const manualGazeStartMsRef = useRef(0)
+  // Gaze bias from clicked targets.
+  const [biasPoints, setBiasPoints] = React.useState<Array<GazeBiasPoint>>([])
+  const [isPickingBiasTarget, setIsPickingBiasTarget] = React.useState(false)
+  const [biasSolution, setBiasSolution] =
+    React.useState<GazeBiasSolution | null>(null)
 
   const folderPickerRef = useRef<HTMLInputElement | null>(null)
   const [folderPickerKey, setFolderPickerKey] = React.useState(0)
@@ -157,19 +186,34 @@ function App() {
   const setTranslationOffset = useConfigStore(
     (state) => state.setTranslationOffset,
   )
-  const { isSaving: isSavingEvents } = useEventPersistence({
-    eventsDirectoryHandle,
-    eventsFile,
-    gazeStartMs,
-  })
-
   // Align-related state
   const [frameDurationMs, setFrameDurationMs] = React.useState<number>(
     DEFAULT_FRAME_DURATION_MS,
   )
-  const gazeStartMinutes = Math.floor(gazeStartMs / 60000)
-  const gazeStartSeconds = Math.floor((gazeStartMs % 60000) / 1000)
-  const gazeStartMilliseconds = gazeStartMs % 1000
+  // The gaze start time is negative when the Neon recording starts before the
+  // video. The fields show its magnitude; a minus sign shows the direction.
+  const gazeStartSign = gazeStartMs < 0 ? -1 : 1
+  const gazeStartAbsMs = Math.abs(gazeStartMs)
+  const gazeStartMinutes = Math.floor(gazeStartAbsMs / 60000)
+  const gazeStartSeconds = Math.floor((gazeStartAbsMs % 60000) / 1000)
+  const gazeStartMilliseconds = gazeStartAbsMs % 1000
+  const isAutoCalibrationActive = Boolean(
+    autoCalibration && isAutoCalibrationEnabled,
+  )
+  // Neon seconds per video second, shared by the gaze overlay and events.
+  const activeGazeTimeScale =
+    isAutoCalibrationActive && autoCalibration
+      ? gazeTimeScale(autoCalibration.driftPpm)
+      : 1
+  // Neon timestamp of the first gaze sample, reported by the video player.
+  const [gazeOriginNs, setGazeOriginNs] = React.useState<number | null>(null)
+  const { isSaving: isSavingEvents } = useEventPersistence({
+    eventsDirectoryHandle,
+    eventsFile,
+    gazeStartMs,
+    gazeOriginNs,
+    gazeTimeScale: activeGazeTimeScale,
+  })
 
   const findGazeFile = (file: FileList) => {
     for (let i = 0; i < file.length; i++) {
@@ -206,6 +250,14 @@ function App() {
       const segments = entry.relativePath.split('/')
       return (
         segments.length === 2 && entry.file.name === 'adjustments-config.json'
+      )
+    })
+
+  const findAutoCalibrationEntry = (entries: Array<FolderPickEntry>) =>
+    entries.find((entry) => {
+      const segments = entry.relativePath.split('/')
+      return (
+        segments.length === 2 && entry.file.name === AUTO_CALIBRATION_FILE_NAME
       )
     })
 
@@ -269,6 +321,16 @@ function App() {
     [adjustmentsConfigFile],
   )
 
+  const setAutoCalibrationInputElement = React.useCallback(
+    (input: HTMLInputElement | null) => {
+      autoCalibrationInputRef.current = input
+      if (input && autoCalibrationFile) {
+        setInputFiles(input, [autoCalibrationFile])
+      }
+    },
+    [autoCalibrationFile],
+  )
+
   const resetDataFolderPicker = () => {
     setFolderPickerKey((k) => k + 1)
     setSelectedGazeFolderLabel('')
@@ -315,6 +377,7 @@ function App() {
     const sceneEntry = findSceneVideoEntry(normalizedEntries)
     const configEntry = findConfigEntry(normalizedEntries)
     const adjustmentsEntry = findAdjustmentsEntry(normalizedEntries)
+    const autoCalibrationEntry = findAutoCalibrationEntry(normalizedEntries)
     const dataFolderName = findDataFolderName(normalizedEntries)
 
     setRecordingDirectoryHandle(directoryHandle ?? null)
@@ -358,6 +421,34 @@ function App() {
     setInputFiles(folderPickerRef.current, dataFolderFiles)
     setSelectedGazeFolderLabel(dataFolderName)
 
+    // A new recording: drop the previous gaze targets and auto-calibration.
+    setBiasPoints([])
+    setIsPickingBiasTarget(false)
+    manualGazeStartMsRef.current = 0
+    let nextAutoCalibration: AutoCalibration | null = null
+    if (autoCalibrationEntry) {
+      try {
+        nextAutoCalibration = parseAutoCalibration(
+          await autoCalibrationEntry.file.text(),
+        )
+      } catch (error) {
+        console.error('Failed to parse auto-calibration.json:', error)
+        toast.error(content.toastAutoCalibrationLoadFailed, {
+          description: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+    setAutoCalibration(nextAutoCalibration)
+    setAutoCalibrationFile(
+      nextAutoCalibration ? (autoCalibrationEntry?.file ?? null) : null,
+    )
+    setInputFiles(
+      autoCalibrationInputRef.current,
+      nextAutoCalibration && autoCalibrationEntry
+        ? [autoCalibrationEntry.file]
+        : [],
+    )
+
     if (adjustmentsEntry) {
       setAdjustmentsConfigFile(adjustmentsEntry.file)
       setInputFiles(adjustmentsInputRef.current, [adjustmentsEntry.file])
@@ -375,6 +466,11 @@ function App() {
       }
     }
 
+    // Applied after the adjustments, so its gaze start time wins.
+    if (nextAutoCalibration) {
+      applyAutoCalibration(nextAutoCalibration, sceneEntry.file.name)
+    }
+
     if (directoryHandle) {
       try {
         const dataDirectoryHandle =
@@ -388,9 +484,9 @@ function App() {
     }
   }
 
+  // Negative values are allowed: the Neon recording started before the video.
   const setGazeStartTime = (nextGazeStartMs: number) => {
-    const boundedGazeStartMs = Math.max(0, Math.round(nextGazeStartMs))
-    setGazeStartTimeInStore(boundedGazeStartMs)
+    setGazeStartTimeInStore(Math.round(nextGazeStartMs))
   }
 
   const setCurrentTimeAsGazeStart = () => {
@@ -407,7 +503,7 @@ function App() {
     const seconds = parseInt(secInput.value) || 0
     const milliseconds = parseInt(msInput.value) || 0
     const totalMs = minutes * 60 * 1000 + seconds * 1000 + milliseconds
-    setGazeStartTime(totalMs)
+    setGazeStartTime(gazeStartSign * totalMs)
   }
 
   const shiftGazeStartByFrame = (direction: 1 | -1) => {
@@ -564,7 +660,9 @@ function App() {
     }
 
   const applyAdjustmentsConfig = (adjustments: AdjustmentsConfigFile) => {
+    manualGazeStartMsRef.current = adjustments.gazeStartTimeMs
     setGazeStartTime(adjustments.gazeStartTimeMs)
+    setBiasPoints(adjustments.gazeBias?.points ?? [])
     setGazeOffset2d({
       x: adjustments.gazeOffset2d.x,
       y: adjustments.gazeOffset2d.y,
@@ -595,14 +693,109 @@ function App() {
     }
   }
 
+  const applyAutoCalibration = (auto: AutoCalibration, videoName: string) => {
+    if (isAutoCalibrationEnabled) {
+      setGazeStartTime(auto.gazeStartTimeMs)
+    }
+    // Project with the intrinsics the tool used. Only replace the FOV
+    // estimate: a frustum calibration the user chose stays.
+    const autoIntrinsics = auto.intrinsics
+    const matchingCalibration =
+      autoIntrinsics && selectedFrustumName === FOV_ESTIMATE_VALUE
+        ? frustumOptions.find((option) =>
+            intrinsicsMatch(option.intrinsics, autoIntrinsics),
+          )
+        : undefined
+    if (matchingCalibration) {
+      setSelectedFrustumName(matchingCalibration.name)
+    }
+    const isOtherVideo = Boolean(
+      auto.videoName && videoName && auto.videoName !== videoName,
+    )
+    if (isOtherVideo) {
+      toast.warning(content.toastAutoCalibrationLoaded, {
+        description: `${String(content.toastAutoCalibrationOtherVideo)} ${auto.videoName}`,
+      })
+      return
+    }
+    toast.success(content.toastAutoCalibrationLoaded, {
+      description: matchingCalibration
+        ? `${String(content.toastAutoCalibrationLoadedDesc)} ${String(content.toastAutoCalibrationIntrinsics)} ${matchingCalibration.name}`
+        : content.toastAutoCalibrationLoadedDesc,
+    })
+  }
+
+  const handleAutoCalibrationUpload = async (file: File) => {
+    try {
+      const auto = parseAutoCalibration(await file.text())
+      if (!isAutoCalibrationActive) {
+        manualGazeStartMsRef.current = gazeStartMs
+      }
+      setAutoCalibration(auto)
+      setAutoCalibrationFile(file)
+      applyAutoCalibration(auto, videoFile?.name ?? '')
+    } catch (error) {
+      console.error('Failed to parse auto-calibration.json:', error)
+      toast.error(content.toastAutoCalibrationLoadFailed, {
+        description: error instanceof Error ? error.message : String(error),
+      })
+      if (autoCalibrationInputRef.current) {
+        autoCalibrationInputRef.current.value = ''
+      }
+    }
+  }
+
+  const handleAutoCalibrationToggle = (enabled: boolean) => {
+    setIsAutoCalibrationEnabled(enabled)
+    if (!autoCalibration || enabled === isAutoCalibrationEnabled) {
+      return
+    }
+    if (enabled) {
+      manualGazeStartMsRef.current = gazeStartMs
+      setGazeStartTime(autoCalibration.gazeStartTimeMs)
+    } else {
+      setGazeStartTime(manualGazeStartMsRef.current)
+    }
+  }
+
+  const handleBiasTargetPick = (point: GazeBiasPoint) => {
+    setBiasPoints((points) => [...points, point])
+    setIsPickingBiasTarget(false)
+  }
+
+  const biasSummary = (() => {
+    if (biasPoints.length === 0) {
+      return String(content.gazeBiasNone)
+    }
+    if (!biasSolution) {
+      return String(content.gazeBiasUnsolved)
+    }
+    const { pitchDeg, yawDeg } = biasSolution.bias
+    const horizontal = `${Math.abs(yawDeg).toFixed(1)}° ${String(yawDeg >= 0 ? content.gazeBiasRight : content.gazeBiasLeft)}`
+    const vertical = `${Math.abs(pitchDeg).toFixed(1)}° ${String(pitchDeg >= 0 ? content.gazeBiasUp : content.gazeBiasDown)}`
+    const residuals = biasSolution.residualsPx
+    const rms = Math.sqrt(
+      residuals.reduce((sum, r) => sum + r * r, 0) / residuals.length,
+    )
+    const spread = residuals.length > 1 ? `, RMS ${rms.toFixed(0)} px` : ''
+    const unit =
+      biasPoints.length === 1 ? content.gazeBiasTarget : content.gazeBiasTargets
+    return `${horizontal}, ${vertical} (${biasPoints.length} ${String(unit)}${spread})`
+  })()
+
   const handleAdjustmentsSave = async () => {
-    const adjustmentsConfig = {
+    const adjustmentsConfig: AdjustmentsConfigFile = {
       gazeStartTimeMs: gazeStartMs,
       gazeOffset2d,
       gazeVisualizerStyle: {
         radius,
         stroke,
         color,
+      },
+      gazeBias: {
+        points: biasPoints,
+        pitchDeg: biasSolution?.bias.pitchDeg,
+        yawDeg: biasSolution?.bias.yawDeg,
       },
     }
 
@@ -630,6 +823,15 @@ function App() {
   const selectedCalibration =
     frustumOptions.find((c) => c.name === selectedFrustumName) ?? null
   const calibratedIntrinsics = selectedCalibration?.intrinsics ?? null
+  const autoIntrinsics = autoCalibration?.intrinsics ?? null
+  const isAutoIntrinsicsMismatch = Boolean(
+    isAutoCalibrationActive &&
+    autoIntrinsics &&
+    !(
+      calibratedIntrinsics &&
+      intrinsicsMatch(calibratedIntrinsics, autoIntrinsics)
+    ),
+  )
 
   const handleFrustumUpload = (file: File) => {
     const reader = new FileReader()
@@ -741,6 +943,15 @@ function App() {
             circleConfig={{ stroke, radius, color }}
             isSavingEvents={isSavingEvents}
             calibratedIntrinsics={calibratedIntrinsics ?? undefined}
+            rotationSegments={
+              isAutoCalibrationActive ? autoCalibration?.segments : undefined
+            }
+            gazeTimeScale={activeGazeTimeScale}
+            biasPoints={biasPoints}
+            isPickingBiasTarget={isPickingBiasTarget}
+            onBiasTargetPick={handleBiasTargetPick}
+            onBiasSolved={setBiasSolution}
+            onGazeOriginChange={setGazeOriginNs}
             onFrameDurationChange={(frameDurationSeconds) => {
               if (frameDurationSeconds > 0) {
                 setFrameDurationMs(frameDurationSeconds * 1000)
@@ -1026,6 +1237,7 @@ function App() {
                     ref={xRotationOffsetRef}
                     id="x-rotation-offset"
                     type="number"
+                    disabled={isAutoCalibrationActive}
                     value={sensorOffsets.rotationDeg.x}
                     min={0}
                     max={360}
@@ -1039,6 +1251,7 @@ function App() {
                     ref={yRotationOffsetRef}
                     id="y-rotation-offset"
                     type="number"
+                    disabled={isAutoCalibrationActive}
                     value={sensorOffsets.rotationDeg.y}
                     min={0}
                     max={360}
@@ -1052,6 +1265,7 @@ function App() {
                     ref={zRotationOffsetRef}
                     id="z-rotation-offset"
                     type="number"
+                    disabled={isAutoCalibrationActive}
                     value={sensorOffsets.rotationDeg.z}
                     min={0}
                     max={360}
@@ -1061,6 +1275,111 @@ function App() {
                     onBlur={handleOffsetInputBlur}
                   />
                 </div>
+                {isAutoCalibrationActive ? (
+                  <p className="text-xs text-muted-foreground">
+                    {content.rotationFromAutoCalibration}
+                  </p>
+                ) : null}
+              </div>
+              <Label
+                className={sectionLabelClassName}
+                htmlFor="auto-calibration-upload"
+              >
+                {content.autoCalibration}
+              </Label>
+              <div
+                id="auto-calibration"
+                className="flex flex-col gap-2 p-4 border-2 border-accent rounded-md"
+              >
+                <Input
+                  ref={setAutoCalibrationInputElement}
+                  id="auto-calibration-upload"
+                  type="file"
+                  accept=".json,application/json"
+                  className="text-muted-foreground"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0]
+                    if (file) {
+                      void handleAutoCalibrationUpload(file)
+                    }
+                  }}
+                />
+                {autoCalibration ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="flex items-center gap-2 text-xs">
+                        <input
+                          id="auto-calibration-enabled"
+                          type="checkbox"
+                          checked={isAutoCalibrationEnabled}
+                          onChange={(e) =>
+                            handleAutoCalibrationToggle(e.target.checked)
+                          }
+                        />
+                        {content.useAutoCalibration}
+                      </label>
+                      <Badge
+                        variant="outline"
+                        className={
+                          autoCalibration.warnings.length
+                            ? 'text-xs text-amber-700 dark:text-amber-400'
+                            : 'text-xs text-green-700 dark:text-green-400'
+                        }
+                      >
+                        {autoCalibration.warnings.length
+                          ? content.autoStatusCheck
+                          : content.autoStatusOk}
+                      </Badge>
+                    </div>
+                    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+                      <dt className="text-muted-foreground">
+                        {content.autoSyncLabel}
+                      </dt>
+                      <dd>
+                        {(autoCalibration.gazeStartTimeMs / 1000).toFixed(3)} s
+                        {Number.isFinite(autoCalibration.syncCorrelation)
+                          ? ` (r = ${autoCalibration.syncCorrelation.toFixed(2)})`
+                          : ''}
+                      </dd>
+                      <dt className="text-muted-foreground">
+                        {content.autoDriftLabel}
+                      </dt>
+                      <dd>{autoCalibration.driftPpm.toFixed(1)} ppm</dd>
+                      <dt className="text-muted-foreground">
+                        {content.autoRotationLabel}
+                      </dt>
+                      <dd className="flex flex-col">
+                        {autoCalibration.segments.map((segment) => (
+                          <span key={segment.startSeconds}>
+                            {autoCalibration.segments.length > 1
+                              ? `${segment.startSeconds.toFixed(0)}–${segment.endSeconds.toFixed(0)} s: `
+                              : ''}
+                            {`(${formatDegrees(segment.rotationDeg.x)}, ${formatDegrees(segment.rotationDeg.y)}, ${formatDegrees(segment.rotationDeg.z)})°`}
+                          </span>
+                        ))}
+                      </dd>
+                    </dl>
+                    {isAutoIntrinsicsMismatch ? (
+                      <p
+                        id="auto-intrinsics-mismatch"
+                        className="text-xs text-amber-700 dark:text-amber-400"
+                      >
+                        {content.autoIntrinsicsMismatch}
+                      </p>
+                    ) : null}
+                    {autoCalibration.warnings.length ? (
+                      <ul className="list-disc pl-4 text-xs text-amber-700 dark:text-amber-400">
+                        {autoCalibration.warnings.map((warning) => (
+                          <li key={warning}>{warning}</li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    {content.autoCalibrationHint}
+                  </p>
+                )}
               </div>
             </AccordionContent>
           </AccordionItem>
@@ -1121,6 +1440,14 @@ function App() {
                 >
                   <SkipBackIcon />
                 </Button>
+                {gazeStartSign < 0 ? (
+                  <span
+                    className="text-sm"
+                    title="Neon started before the video"
+                  >
+                    −
+                  </span>
+                ) : null}
                 <Input
                   id="m-gst"
                   type="number"
@@ -1204,6 +1531,45 @@ function App() {
                   onChange={handleGazeOffset2dChange('y')}
                   onBlur={handleGazeOffset2dBlur('y')}
                 />
+              </div>
+              <Label className={sectionLabelClassName} htmlFor="gaze-bias">
+                {content.gazeBias}
+              </Label>
+              <div id="gaze-bias" className="flex flex-col gap-2">
+                <p className="text-xs text-muted-foreground">
+                  {content.gazeBiasHint}
+                </p>
+                <div className="flex flex-row items-center gap-2">
+                  <Button
+                    id="pick-gaze-target"
+                    type="button"
+                    size="sm"
+                    variant={isPickingBiasTarget ? 'default' : 'outline'}
+                    disabled={!videoFile || !gazeFile || !configFile}
+                    onClick={() => setIsPickingBiasTarget((value) => !value)}
+                  >
+                    <CrosshairIcon />
+                    {isPickingBiasTarget
+                      ? content.pickingGazeTarget
+                      : content.pickGazeTarget}
+                  </Button>
+                  <Button
+                    id="clear-gaze-targets"
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={biasPoints.length === 0}
+                    onClick={() => {
+                      setBiasPoints([])
+                      setIsPickingBiasTarget(false)
+                    }}
+                  >
+                    {content.clearGazeTargets}
+                  </Button>
+                </div>
+                <p id="gaze-bias-summary" className="text-xs">
+                  {biasSummary}
+                </p>
               </div>
             </AccordionContent>
           </AccordionItem>

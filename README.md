@@ -15,6 +15,8 @@ The app runs entirely in the browser. You load a scene video, a folder containin
 - Loads a local XR scene video file
 - Loads Neon gaze data from a selected folder
 - Projects gaze using azimuth/elevation data plus the XR calibration config
+- Applies an automatic post-hoc calibration (`auto-calibration.json`): gaze start time, clock drift, and the Neon mount rotation for each headset seating. See [tools/auto-calibration](tools/auto-calibration/README.md)
+- Corrects the wearer's gaze bias from one or more clicks on points the participant fixated
 - Lets you align gaze timing to the video with direct time input and frame stepping
 - Shows custom video controls with playback speed, volume, fullscreen, and frame-by-frame navigation
 - Displays an event timeline for review annotations
@@ -69,6 +71,12 @@ npm run check
 5. Set or fine-tune the gaze start time.
 6. Review the overlay and add, rename, or delete timeline events.
 
+With auto-calibration, steps 1–5 shrink:
+
+1. Run `python tools/auto-calibration/autocal.py "RECORDING_FOLDER"` once per recording.
+2. Choose the recording folder (Setup > Recording Folder). The player applies `auto-calibration.json`.
+3. Click a point the participant fixated (Adjustments > Gaze bias > Pick Target), then save the adjustments.
+
 If the selected folder contains an `events.csv`, the timeline is initialized from that file. Timeline edits are then serialized back to `events.csv`.
 
 ## Expected Input Files
@@ -93,6 +101,8 @@ The selected folder should contain:
 This file is used to build the gaze projector so azimuth/elevation samples can be mapped into video coordinates. The file contains the pose offset of the neon module from the Quest 3 headset. This is generatable from [Neon's MRTK3 Template project](https://docs.pupil-labs.com/neon/neon-xr/MRTK3-template-project/#quest-3), with the calibration scene.
 
 Calibration is only necessary once for the official Neon XR Quest 3 headset mount, and once per session for the other neon modules (e.g., Pupil Neon ready-set-go model).
+
+`tools/auto-calibration/autocal.py` measures the mount rotation from the recording itself, so it needs no calibration scene. It also detects reseats of the headset. `config.json` still supplies the mount position.
 
 ## `gaze.csv` Format
 
@@ -131,11 +141,25 @@ Two event names are treated as reserved timeline markers:
 
 These can be displayed but not manually renamed or deleted from the UI.
 
+Events added in the player get the type `posthoc player`.
+
+### Event times
+
+The timeline places events on the gaze overlay's clock. The first gaze sample sits at the gaze start time, and the auto-calibration's clock drift applies when it is on. `recording.begin` therefore appears before the gaze start time, usually by 0.2–1.9 s. Saved `events.csv` files keep Neon timestamps.
+
+Before 4 December 2026 the player measured from `recording.begin` instead of the first gaze sample. It showed markers late and saved new events early, by the time from `recording.begin` to the first gaze sample. To correct events saved then, run this once per recording, before adding new events:
+
+```bash
+python tools/fix_player_event_times.py "RECORDING_FOLDER"          # list the changes
+python tools/fix_player_event_times.py "RECORDING_FOLDER" --apply  # write them
+```
+
+It shifts only `posthoc player` events and keeps the original as `events.csv.orig`. After the correction, those events appear where they were placed.
+
 ## Notes
 
 - Gaze alignment is stored in milliseconds and can be nudged by detected video frame duration.
 - If the browser loads the video but does not expose video dimensions, the app prompts for manual width and height so projection can still be initialized.
-- Event timestamps shown in the timeline are normalized to the current gaze start offset, while saved `events.csv` output is written back in the original recording time base.
 
 ## Stack
 

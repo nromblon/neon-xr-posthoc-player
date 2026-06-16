@@ -1,3 +1,4 @@
+import type { GazeBiasPoint } from '@/lib/gaze-bias'
 import type { NeonXRConfig } from '@/lib/gaze-projection'
 
 export interface SensorOffsetValues {
@@ -14,6 +15,7 @@ export interface SensorOffsetValues {
 }
 
 export interface AdjustmentsConfigFile {
+  /** Video time (ms) of the first gaze sample. Negative if gaze starts first. */
   gazeStartTimeMs: number
   gazeOffset2d: {
     x: number
@@ -23,6 +25,13 @@ export interface AdjustmentsConfigFile {
     radius: number
     stroke: number
     color: string
+  }
+  /** Clicked gaze targets; the player solves the gaze bias from them. */
+  gazeBias?: {
+    points: Array<GazeBiasPoint>
+    /** Solved bias when saved, for reference only. */
+    pitchDeg?: number
+    yawDeg?: number
   }
 }
 
@@ -36,6 +45,9 @@ interface AdjustmentsConfigFileInput {
     radius?: unknown
     stroke?: unknown
     color?: unknown
+  }
+  gazeBias?: {
+    points?: unknown
   }
 }
 
@@ -255,6 +267,24 @@ function normalizeColor(value: unknown, fallback: string) {
   return typeof value === 'string' && value.trim().length > 0 ? value : fallback
 }
 
+function normalizeBiasPoints(value: unknown): Array<GazeBiasPoint> {
+  if (!Array.isArray(value)) {
+    return []
+  }
+  return value.flatMap((item: unknown) => {
+    if (typeof item !== 'object' || item === null) {
+      return []
+    }
+    const { videoTimeMs, x, y } = item as Record<string, unknown>
+    return typeof videoTimeMs === 'number' &&
+      typeof x === 'number' &&
+      typeof y === 'number' &&
+      [videoTimeMs, x, y].every(Number.isFinite)
+      ? [{ videoTimeMs, x, y }]
+      : []
+  })
+}
+
 export async function readAdjustmentsConfig(
   file: File,
 ): Promise<AdjustmentsConfigFile> {
@@ -262,10 +292,10 @@ export async function readAdjustmentsConfig(
   const config = JSON.parse(text) as AdjustmentsConfigFileInput
 
   return {
-    gazeStartTimeMs: Math.max(
-      0,
-      Math.round(normalizeFiniteNumber(config.gazeStartTimeMs, 0)),
+    gazeStartTimeMs: Math.round(
+      normalizeFiniteNumber(config.gazeStartTimeMs, 0),
     ),
+    gazeBias: { points: normalizeBiasPoints(config.gazeBias?.points) },
     gazeOffset2d: {
       x: normalizeFiniteNumber(config.gazeOffset2d?.x, 0),
       y: normalizeFiniteNumber(config.gazeOffset2d?.y, 0),

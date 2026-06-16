@@ -62,6 +62,77 @@ const appContent = {
     sensorOffsets: t({ en: 'Sensor Offsets', ja: 'センサーオフセット' }),
     translationMm: t({ en: 'Translation (mm)', ja: '平行移動 (mm)' }),
     rotationDeg: t({ en: 'Rotation (degrees)', ja: '回転 (度)' }),
+    rotationFromAutoCalibration: t({
+      en: 'Rotation comes from auto-calibration.json. Turn it off to edit.',
+      ja: '回転は auto-calibration.json から適用されています。編集するにはオフにしてください。',
+    }),
+
+    // Auto-calibration
+    autoCalibration: t({
+      en: 'Auto-Calibration (auto-calibration.json)',
+      ja: '自動キャリブレーション (auto-calibration.json)',
+    }),
+    useAutoCalibration: t({
+      en: 'Use auto-calibration',
+      ja: '自動キャリブレーションを使用',
+    }),
+    autoCalibrationHint: t({
+      en: 'Create it with tools/auto-calibration/autocal.py. It sets the gaze start time, clock drift and mount rotation.',
+      ja: 'tools/auto-calibration/autocal.py で作成します。視線開始時間、クロックドリフト、マウント回転を設定します。',
+    }),
+    autoSyncLabel: t({ en: 'Gaze start', ja: '視線開始' }),
+    autoDriftLabel: t({ en: 'Clock drift', ja: 'クロックドリフト' }),
+    autoRotationLabel: t({ en: 'Mount rotation', ja: 'マウント回転' }),
+    autoStatusOk: t({ en: 'OK', ja: 'OK' }),
+    autoStatusCheck: t({ en: 'Check', ja: '要確認' }),
+    toastAutoCalibrationLoaded: t({
+      en: 'Auto-Calibration Loaded',
+      ja: '自動キャリブレーションを読み込みました',
+    }),
+    toastAutoCalibrationLoadedDesc: t({
+      en: 'Applied the gaze start time, clock drift and mount rotation.',
+      ja: '視線開始時間、クロックドリフト、マウント回転を適用しました。',
+    }),
+    toastAutoCalibrationIntrinsics: t({
+      en: 'Recording Mode set to match its camera intrinsics:',
+      ja: 'カメラ内部パラメータに合わせて録画モードを設定しました:',
+    }),
+    autoIntrinsicsMismatch: t({
+      en: 'The auto-calibration was made with other camera intrinsics. Choose the matching Recording Mode, or the gaze can be off by several degrees.',
+      ja: '自動キャリブレーションは別のカメラ内部パラメータで作成されました。一致する録画モードを選択してください。選択しないと視線が数度ずれることがあります。',
+    }),
+    toastAutoCalibrationLoadFailed: t({
+      en: 'Auto-Calibration Load Failed',
+      ja: '自動キャリブレーションの読み込みに失敗しました',
+    }),
+    toastAutoCalibrationOtherVideo: t({
+      en: 'This file was made for another video:',
+      ja: 'このファイルは別の映像用に作成されています:',
+    }),
+
+    // Gaze bias
+    gazeBias: t({ en: 'Gaze Bias', ja: '視線バイアス' }),
+    gazeBiasHint: t({
+      en: 'Pause where the participant looks at a known point, press Pick Target, then click that point. One target is enough; more are averaged.',
+      ja: '参加者が既知の点を見ている場面で一時停止し、「ターゲットを選択」を押してからその点をクリックします。1点で十分です。複数点は平均されます。',
+    }),
+    pickGazeTarget: t({ en: 'Pick Target', ja: 'ターゲットを選択' }),
+    pickingGazeTarget: t({
+      en: 'Click the target in the video...',
+      ja: '映像内のターゲットをクリック...',
+    }),
+    clearGazeTargets: t({ en: 'Clear', ja: 'クリア' }),
+    gazeBiasNone: t({ en: 'No bias set', ja: 'バイアス未設定' }),
+    gazeBiasTarget: t({ en: 'target', ja: '点' }),
+    gazeBiasTargets: t({ en: 'targets', ja: '点' }),
+    gazeBiasUnsolved: t({
+      en: 'Cannot solve: no gaze data at the picked times',
+      ja: '解けません: 選択した時刻に視線データがありません',
+    }),
+    gazeBiasRight: t({ en: 'right', ja: '右' }),
+    gazeBiasLeft: t({ en: 'left', ja: '左' }),
+    gazeBiasUp: t({ en: 'up', ja: '上' }),
+    gazeBiasDown: t({ en: 'down', ja: '下' }),
 
     // Adjustments
     adjustments: t({ en: 'Adjustments', ja: '調整' }),
