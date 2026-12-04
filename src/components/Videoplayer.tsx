@@ -4,9 +4,29 @@ import { VideoControls } from './video-player/video-controls'
 import type { Output } from 'mediabunny'
 
 import type { SensorOffsetValues } from '@/lib/config-file'
-import type { CameraIntrinsics, Projector } from '@/lib/gaze-projection'
+import type { MountRotationDeg } from '@/lib/auto-calibration'
+import type { GazeBiasPoint, GazeBiasSolution } from '@/lib/gaze-bias'
+import type {
+  CameraIntrinsics,
+  GazeBias,
+  NeonXRConfig,
+  Projector,
+} from '@/lib/gaze-projection'
 import type { VideoExportState } from '@/lib/video-export'
-import { buildProjector, debugProjector, projectGazeSample } from '@/lib/gaze-projection'
+import {
+  azElToRayScene,
+  buildProjector,
+  debugProjector,
+  projectGazeSample,
+  withGazeBias,
+} from '@/lib/gaze-projection'
+import { segmentIndexAt } from '@/lib/auto-calibration'
+import { solveGazeBias } from '@/lib/gaze-bias'
+import {
+  findGazeIndex,
+  gazeAnglesAt,
+  medianGazeAround,
+} from '@/lib/gaze-sampling'
 import { Button } from '@/components/ui/button'
 import { applySensorOffsetsToConfig } from '@/lib/config-file'
 import {
@@ -42,9 +62,75 @@ interface VideoPlayerProps {
   circleConfig: CircleConfig
   isSavingEvents: boolean
   calibratedIntrinsics?: CameraIntrinsics
+  /**
+   * Mount rotation per video-time segment, from auto-calibration.json. When
+   * set, it replaces the rotation in sensorOffsets.
+   */
+  rotationSegments?: ReadonlyArray<RotationSegment>
+  /** Neon seconds per video second: 1 + clock drift. */
+  gazeTimeScale?: number
+  /** Clicked gaze targets that define the gaze bias. */
+  biasPoints?: ReadonlyArray<GazeBiasPoint>
+  /** When true, a click on the video adds a gaze target. */
+  isPickingBiasTarget?: boolean
+  onBiasTargetPick?: (point: GazeBiasPoint) => void
+  onBiasSolved?: (solution: GazeBiasSolution | null) => void
+  /**
+   * Called with the Neon timestamp (ns) of the first gaze sample, which the
+   * overlay shows at the gaze start time, or null while no gaze is loaded.
+   */
+  onGazeOriginChange?: (timestampNs: number | null) => void
   onFrameDurationChange?: (frameDurationSeconds: number) => void
   onExportReady?: (exportHandler: (() => Promise<void>) | null) => void
   onExportStateChange?: (state: VideoExportState) => void
+}
+
+interface RotationSegment {
+  startSeconds: number
+  endSeconds: number
+  rotationDeg: MountRotationDeg
+}
+
+/** A projector that applies from a video time on. */
+interface ProjectorSegment {
+  startSeconds: number
+  projector: Projector
+}
+
+/** Gaze targets within this time of the current frame are drawn. */
+const BIAS_MARKER_WINDOW_SECONDS = 0.5
+
+function withMountRotation(
+  config: NeonXRConfig,
+  rotationDeg: MountRotationDeg,
+): NeonXRConfig {
+  return {
+    ...config,
+    sensorCalibration: {
+      ...config.sensorCalibration,
+      offset: { ...config.sensorCalibration.offset, rotation: rotationDeg },
+    },
+  }
+}
+
+function projectorAt(
+  segments: ReadonlyArray<ProjectorSegment>,
+  timeSeconds: number,
+): Projector | null {
+  if (segments.length === 0) {
+    return null
+  }
+  return segments[segmentIndexAt(segments, timeSeconds)].projector
+}
+
+function applyGazeBias(
+  segments: ReadonlyArray<ProjectorSegment>,
+  bias: GazeBias | null,
+): Array<ProjectorSegment> {
+  return segments.map((segment) => ({
+    startSeconds: segment.startSeconds,
+    projector: withGazeBias(segment.projector, bias),
+  }))
 }
 
 interface GazeDataPoint {
@@ -158,6 +244,13 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
   circleConfig = defaultCircleConfig,
   isSavingEvents,
   calibratedIntrinsics,
+  rotationSegments,
+  gazeTimeScale = 1,
+  biasPoints,
+  isPickingBiasTarget = false,
+  onBiasTargetPick,
+  onBiasSolved,
+  onGazeOriginChange,
   onFrameDurationChange,
   onExportReady,
   onExportStateChange,
@@ -170,7 +263,14 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const layerCanvasRefs = useRef<Record<string, HTMLCanvasElement | null>>({})
   const gazeDataRef = useRef<Array<GazeDataPoint>>([])
   const gazeStartRef = useRef<number | null>(null)
-  const gazeProjectorRef = useRef<Projector | null>(null)
+  // Projectors per rotation segment: without the gaze bias (for solving it)
+  // and with it (for drawing).
+  const baseProjectorsRef = useRef<Array<ProjectorSegment>>([])
+  const gazeProjectorsRef = useRef<Array<ProjectorSegment>>([])
+  const gazeBiasRef = useRef<GazeBias | null>(null)
+  const biasPointsRef = useRef<ReadonlyArray<GazeBiasPoint>>(biasPoints ?? [])
+  const gazeTimeScaleRef = useRef(gazeTimeScale)
+  const [projectorVersion, setProjectorVersion] = useState(0)
   const gazeIndexRef = useRef(0)
   const circleConfigRef = useRef(circleConfig)
   const enabledLayersRef = useRef<Record<string, boolean>>({ gaze: true })
@@ -246,6 +346,7 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
     (
       { canvas, context, video }: OverlayRenderState,
       nextGazeIndexRef: React.MutableRefObject<number>,
+      showBiasMarkers = false,
     ) => {
       const gazeData = gazeDataRef.current
       const gazeStart = gazeStartRef.current
@@ -269,52 +370,83 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
         context.restore()
       }
 
+      // Crosshairs on the clicked gaze-bias targets near the current frame.
+      const drawBiasMarkers = () => {
+        if (!showBiasMarkers) {
+          return
+        }
+        context.save()
+        for (const point of biasPointsRef.current) {
+          if (
+            Math.abs(point.videoTimeMs / 1000 - video.currentTime) >
+            BIAS_MARKER_WINDOW_SECONDS
+          ) {
+            continue
+          }
+          for (const [style, width] of [
+            ['rgba(0, 0, 0, 0.8)', 4],
+            ['#ffffff', 2],
+          ] as const) {
+            context.strokeStyle = style
+            context.lineWidth = width
+            context.beginPath()
+            context.moveTo(point.x - 10, point.y)
+            context.lineTo(point.x + 10, point.y)
+            context.moveTo(point.x, point.y - 10)
+            context.lineTo(point.x, point.y + 10)
+            context.stroke()
+          }
+        }
+        context.restore()
+      }
+
+      context.clearRect(0, 0, canvas.width, canvas.height)
+
       if (!gazeData.length || gazeStart === null) {
-        context.clearRect(0, 0, canvas.width, canvas.height)
         drawNoGaze()
+        drawBiasMarkers()
         return
       }
 
       const offsetSeconds = gazeStartMsRef.current / 1000
       if (video.currentTime < offsetSeconds) {
-        context.clearRect(0, 0, canvas.width, canvas.height)
         drawNoGaze()
+        drawBiasMarkers()
         return
       }
 
+      // Video time to Neon time: the gaze start offset, then the clock drift.
       const videoTimeNs =
-        gazeStart + (video.currentTime - offsetSeconds) * 1_000_000_000
-      let i = nextGazeIndexRef.current
-      while (
-        i + 1 < gazeData.length &&
-        gazeData[i + 1].timestampNs <= videoTimeNs
-      ) {
-        i += 1
-      }
-      while (i > 0 && gazeData[i].timestampNs > videoTimeNs) {
-        i -= 1
-      }
+        gazeStart +
+        (video.currentTime - offsetSeconds) *
+          gazeTimeScaleRef.current *
+          1_000_000_000
+      const i = findGazeIndex(gazeData, videoTimeNs)
       nextGazeIndexRef.current = i
 
-      if (gazeProjectorRef.current === null) {
-        context.clearRect(0, 0, canvas.width, canvas.height)
+      const projector = projectorAt(
+        gazeProjectorsRef.current,
+        video.currentTime,
+      )
+      if (projector === null) {
         drawNoGaze('Gaze projector not ready')
+        drawBiasMarkers()
         return
       }
 
-      const point = gazeData[i]
+      const angles = gazeAnglesAt(gazeData, i, videoTimeNs)
       const projectedPoint = projectGazeSample(
-        gazeProjectorRef.current,
-        point.azimuthDeg,
-        point.elevationDeg,
+        projector,
+        angles.azimuthDeg,
+        angles.elevationDeg,
       )
       if (
         !projectedPoint.valid ||
         projectedPoint.x === null ||
         projectedPoint.y === null
       ) {
-        context.clearRect(0, 0, canvas.width, canvas.height)
         drawNoGaze('Invalid projected gaze point')
+        drawBiasMarkers()
         return
       }
 
@@ -325,7 +457,6 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
       // racing the async projector rebuild.
       const { x: gazeOffsetX, y: gazeOffsetY } = gazeOffset2dRef.current
       const nextCircleConfig = circleConfigRef.current
-      context.clearRect(0, 0, canvas.width, canvas.height)
       context.beginPath()
       context.arc(
         projectedPoint.x + gazeOffsetX,
@@ -337,6 +468,7 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
       context.strokeStyle = nextCircleConfig.color
       context.lineWidth = nextCircleConfig.stroke
       context.stroke()
+      drawBiasMarkers()
     },
     [],
   )
@@ -346,6 +478,7 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
       video: HTMLVideoElement,
       targetCanvases: Record<string, HTMLCanvasElement | null>,
       nextGazeIndexRef: React.MutableRefObject<number>,
+      showBiasMarkers = false,
     ) => {
       for (const [id, layer] of layerRegistryRef.current) {
         const canvas = targetCanvases[id]
@@ -357,7 +490,11 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
         if (!enabledLayersRef.current[id]) continue
 
         if (id === 'gaze') {
-          drawGazeLayer({ canvas, context, video }, nextGazeIndexRef)
+          drawGazeLayer(
+            { canvas, context, video },
+            nextGazeIndexRef,
+            showBiasMarkers,
+          )
           continue
         }
 
@@ -398,6 +535,67 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
     gazeOffset2dRef.current = gazeOffset2d
     drawFrameRef.current?.()
   }, [gazeOffset2d])
+
+  // On clock drift change (auto-calibration on or off): redraw.
+  useEffect(() => {
+    gazeTimeScaleRef.current = gazeTimeScale
+    drawFrameRef.current?.()
+  }, [gazeTimeScale])
+
+  // On gaze target change: update the markers. The bias is solved below.
+  useEffect(() => {
+    biasPointsRef.current = biasPoints ?? []
+    drawFrameRef.current?.()
+  }, [biasPoints])
+
+  // Solve the gaze bias from the clicked targets. It depends on the projectors
+  // (mount rotation, intrinsics), the gaze data and the time alignment.
+  useEffect(() => {
+    const points = biasPoints ?? []
+    const segments = baseProjectorsRef.current
+    const gazeData = gazeDataRef.current
+    const gazeStart = gazeStartRef.current
+    let solution: GazeBiasSolution | null = null
+    if (
+      points.length &&
+      segments.length &&
+      gazeData.length &&
+      gazeStart !== null
+    ) {
+      const observations = []
+      for (const point of points) {
+        const timeSeconds = point.videoTimeMs / 1000
+        const gazeTimeNs =
+          gazeStart +
+          (timeSeconds - gazeStartMs / 1000) * gazeTimeScale * 1_000_000_000
+        const gaze = medianGazeAround(gazeData, gazeTimeNs)
+        const projector = projectorAt(segments, timeSeconds)
+        if (!gaze || !projector) {
+          continue
+        }
+        // The 2D offset is added at draw time, so aim the bias at the click
+        // minus that offset.
+        observations.push({
+          ray: azElToRayScene(gaze.azimuthDeg, gaze.elevationDeg),
+          target: { x: point.x - gazeOffset2d.x, y: point.y - gazeOffset2d.y },
+          projector,
+        })
+      }
+      solution = solveGazeBias(observations)
+    }
+    gazeBiasRef.current = solution?.bias ?? null
+    gazeProjectorsRef.current = applyGazeBias(segments, gazeBiasRef.current)
+    onBiasSolved?.(solution)
+    drawFrameRef.current?.()
+  }, [
+    biasPoints,
+    gazeOffset2d,
+    gazeStartMs,
+    gazeTimeScale,
+    isGazeDataReady,
+    onBiasSolved,
+    projectorVersion,
+  ])
 
   // On Gaze Data File Change: load and parse new gaze data
   useEffect(() => {
@@ -485,6 +683,12 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
     void loadGazeData()
   }, [gazeDataFile])
 
+  // Report the gaze origin, so event markers can use the overlay's clock.
+  useEffect(() => {
+    onGazeOriginChange?.(isGazeDataReady ? gazeStartRef.current : null)
+    return () => onGazeOriginChange?.(null)
+  }, [isGazeDataReady, onGazeOriginChange])
+
   // On Video File Change: reset video src and redraw
   useEffect(() => {
     const url = URL.createObjectURL(videoFile)
@@ -508,7 +712,8 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
     let cancelled = false
     let buildAttemptId = 0
 
-    gazeProjectorRef.current = null
+    baseProjectorsRef.current = []
+    gazeProjectorsRef.current = []
     setIsProjectorReady(false)
     drawFrameRef.current?.()
 
@@ -533,20 +738,39 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
             JSON.parse(text),
             sensorOffsets,
           )
-          const projector = buildProjector(
-            config,
-            {
-              videoWidth,
-              videoHeight,
-              fovHorizontalDeg,
-            },
-            calibratedIntrinsics,
+          const videoParams = { videoWidth, videoHeight, fovHorizontalDeg }
+          // One projector per auto-calibration segment (each with its own
+          // mount rotation), or one for the whole video from config.json.
+          const segments: Array<ProjectorSegment> =
+            rotationSegments && rotationSegments.length > 0
+              ? rotationSegments.map((segment) => ({
+                  startSeconds: segment.startSeconds,
+                  projector: buildProjector(
+                    withMountRotation(config, segment.rotationDeg),
+                    videoParams,
+                    calibratedIntrinsics,
+                  ),
+                }))
+              : [
+                  {
+                    startSeconds: 0,
+                    projector: buildProjector(
+                      config,
+                      videoParams,
+                      calibratedIntrinsics,
+                    ),
+                  },
+                ]
+
+          debugProjector(segments[0].projector)
+
+          baseProjectorsRef.current = segments
+          gazeProjectorsRef.current = applyGazeBias(
+            segments,
+            gazeBiasRef.current,
           )
-
-          debugProjector(projector)
-
-          gazeProjectorRef.current = projector
           setIsProjectorReady(true)
+          setProjectorVersion((version) => version + 1)
           setNeedsManualVideoDimensions(false)
           drawFrameRef.current?.()
         } catch (e) {
@@ -581,13 +805,15 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
     }
   }, [
+    calibratedIntrinsics,
     fovHorizontalDeg,
     manualVideoDimensions,
+    rotationSegments,
     sensorOffsets,
     videoFile,
     videoRef,
     xrConfigFile,
-  ]) // depends on source, metadata, and config
+  ]) // depends on source, metadata, config, intrinsics and auto-calibration
 
   // On Enabled Layers Change: redraw with new layer visibility
   useEffect(() => {
@@ -639,7 +865,7 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const drawFrame = () => {
       setCurrentTime(video.currentTime)
       setDuration(Number.isFinite(video.duration) ? video.duration : 0)
-      drawLayersForVideo(video, layerCanvasRefs.current, gazeIndexRef)
+      drawLayersForVideo(video, layerCanvasRefs.current, gazeIndexRef, true)
     }
     drawFrameRef.current = drawFrame
 
@@ -788,7 +1014,7 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
       return
     }
 
-    if (!gazeDataRef.current.length || gazeProjectorRef.current === null) {
+    if (!gazeDataRef.current.length || gazeProjectorsRef.current.length === 0) {
       setExportState(
         createVideoExportState('error', {
           errorMessage:
@@ -1252,6 +1478,24 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }
 
+  // Click on the video in pick mode: record the target in video pixels, using
+  // the same mapping as the gaze overlay canvas.
+  const handleBiasTargetClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    const video = videoRef.current
+    const canvas = canvasRef.current
+    if (!video || !canvas || !onBiasTargetPick) return
+
+    const rect = canvas.getBoundingClientRect()
+    if (!rect.width || !rect.height) return
+
+    video.pause()
+    onBiasTargetPick({
+      videoTimeMs: Math.round(video.currentTime * 1000),
+      x: ((event.clientX - rect.left) / rect.width) * canvas.width,
+      y: ((event.clientY - rect.top) / rect.height) * canvas.height,
+    })
+  }
+
   const toggleLayer = (layerId: string) => {
     setEnabledLayers((currentLayers) => ({
       ...currentLayers,
@@ -1396,6 +1640,13 @@ const VideoPlayer: React.FC<VideoPlayerProps> = ({
             className="pointer-events-none absolute inset-0 h-full w-full"
           />
         ))}
+        {isPickingBiasTarget ? (
+          <div
+            className="absolute inset-0 cursor-crosshair ring-2 ring-inset ring-amber-400"
+            title={String(content.pickGazeTargetHint)}
+            onClick={handleBiasTargetClick}
+          />
+        ) : null}
       </div>
 
       {needsManualVideoDimensions ? (

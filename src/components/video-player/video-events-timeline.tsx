@@ -11,6 +11,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { useConfigStore } from '@/store/configStore'
 import { useEventStore } from '@/store/eventStore'
 import { Badge } from '@/components/ui/badge'
+import { timelineToNeonNs } from '@/lib/event-time'
 
 const TIMELINE_PLAYHEAD = '#6366f1'
 const LOCKED_EVENT_NAMES = new Set(['recording.begin', 'recording.end'])
@@ -41,6 +42,7 @@ export const VideoEventsTimeline: React.FC<VideoEventsTimelineProps> = ({
   const eventOriginTimestampNs = useEventStore(
     (state) => state.eventOriginTimestampNs,
   )
+  const eventTimeScale = useEventStore((state) => state.eventTimeScale)
   const renameEvent = useEventStore((state) => state.renameEvent)
   const removeEvent = useEventStore((state) => state.removeEvent)
   const [addingEvent, setAddingEvent] = React.useState(false)
@@ -153,6 +155,20 @@ export const VideoEventsTimeline: React.FC<VideoEventsTimelineProps> = ({
     stopEditingEvent()
   }
 
+  // Neon timestamp of a timeline time, on the gaze overlay's clock.
+  const toNeonTimestampNs = (timelineNs: number) =>
+    Math.max(
+      timelineToNeonNs(
+        {
+          originNs: eventOriginTimestampNs,
+          gazeStartMs: gazeStartTime,
+          timeScale: eventTimeScale,
+        },
+        timelineNs,
+      ),
+      0,
+    )
+
   const handleAddEvent = () => {
     setAddingEvent(true)
     setDraftName('')
@@ -178,17 +194,13 @@ export const VideoEventsTimeline: React.FC<VideoEventsTimelineProps> = ({
     }
 
     const timelineTimestampNs = Math.round(currentTime * 1_000_000_000)
-    const gazeStartOffsetNs = Math.round(gazeStartTime * 1_000_000)
 
     addEvent({
       recording_id: recordingId,
       type: 'posthoc player',
       name: trimmedName,
       timestamp_ns: timelineTimestampNs,
-      utx_timestamp_ns: Math.max(
-        timelineTimestampNs - gazeStartOffsetNs + eventOriginTimestampNs,
-        0,
-      ),
+      utx_timestamp_ns: toNeonTimestampNs(timelineTimestampNs),
     })
   }
 
@@ -428,11 +440,8 @@ export const VideoEventsTimeline: React.FC<VideoEventsTimelineProps> = ({
                 eventItems={[
                   {
                     timestamp_ns: Math.round(currentTime * 1_000_000_000),
-                    utx_timestamp_ns: Math.max(
-                      Math.round(currentTime * 1_000_000_000) -
-                        Math.round(gazeStartTime * 1_000_000) +
-                        eventOriginTimestampNs,
-                      0,
+                    utx_timestamp_ns: toNeonTimestampNs(
+                      Math.round(currentTime * 1_000_000_000),
                     ),
                     name: draftName,
                   } as AnnotationEvent,

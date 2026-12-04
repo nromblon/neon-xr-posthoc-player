@@ -1,34 +1,22 @@
 import * as React from 'react'
 
-import type { Event as AnnotationEvent } from '@/types/annotations'
-import { parseCsvLine, serializeEventsCsv, writeEventsCsv } from '@/lib/utils'
+import type { EventTimeMap } from '@/lib/event-time'
+import { positionEvents } from '@/lib/event-time'
+import { parseEventsCsv } from '@/lib/events-csv'
+import { serializeEventsCsv, writeEventsCsv } from '@/lib/utils'
 import { useEventStore } from '@/store/eventStore'
-
-const NANOSECONDS_PER_MILLISECOND = 1_000_000
-
-function normalizeHeaderName(header: string) {
-  return header
-    .trim()
-    .replace(/^['"`]+|['"`]+$/g, '')
-    .toLowerCase()
-}
-
-function getPinnedEventSortRank(name: string) {
-  if (name === 'recording.begin') {
-    return 0
-  }
-
-  if (name === 'recording.end') {
-    return 1
-  }
-
-  return 2
-}
 
 interface UseEventPersistenceParams {
   eventsDirectoryHandle: FileSystemDirectoryHandle | null
   eventsFile: File | null
   gazeStartMs: number
+  /**
+   * Neon timestamp (ns) of the first gaze sample, which the player shows at
+   * gazeStartMs. Null until gaze.csv is parsed; recording.begin stands in.
+   */
+  gazeOriginNs: number | null
+  /** Neon seconds per video second: 1 + clock drift. */
+  gazeTimeScale: number
 }
 
 interface UseEventPersistenceResult {
@@ -42,16 +30,28 @@ export function useEventPersistence({
   eventsDirectoryHandle,
   eventsFile,
   gazeStartMs,
+  gazeOriginNs,
+  gazeTimeScale,
 }: UseEventPersistenceParams): UseEventPersistenceResult {
   const events = useEventStore((state) => state.events)
   const removeEvents = useEventStore((state) => state.removeEvents)
   const setEventOriginTimestampNs = useEventStore(
     (state) => state.setEventOriginTimestampNs,
   )
+  const setEventTimeScale = useEventStore((state) => state.setEventTimeScale)
   const setEvents = useEventStore((state) => state.setEvents)
   const setRecordingId = useEventStore((state) => state.setRecordingId)
-  const gazeStartMsRef = React.useRef(gazeStartMs)
-  const previousTimelineGazeStartMsRef = React.useRef(gazeStartMs)
+  // recording.begin (or the first event) until the gaze origin is known.
+  const [fallbackOriginNs, setFallbackOriginNs] = React.useState(0)
+  // Event markers use the gaze overlay's clock (see event-time.ts).
+  const timeMap = React.useMemo<EventTimeMap>(
+    () => ({
+      originNs: gazeOriginNs ?? fallbackOriginNs,
+      gazeStartMs,
+      timeScale: gazeTimeScale > 0 ? gazeTimeScale : 1,
+    }),
+    [fallbackOriginNs, gazeOriginNs, gazeStartMs, gazeTimeScale],
+  )
   const persistedEventsCsvRef = React.useRef(serializeEventsCsv([]))
   const skipNextSaveRef = React.useRef(false)
   const [isLoading, setIsLoading] = React.useState(false)
@@ -60,18 +60,18 @@ export function useEventPersistence({
   const [saveError, setSaveError] = React.useState<Error | null>(null)
 
   React.useEffect(() => {
-    gazeStartMsRef.current = gazeStartMs
-  }, [gazeStartMs])
+    setEventOriginTimestampNs(timeMap.originNs)
+    setEventTimeScale(timeMap.timeScale)
+  }, [setEventOriginTimestampNs, setEventTimeScale, timeMap])
 
   React.useEffect(() => {
     let cancelled = false
 
     const resetEvents = () => {
       skipNextSaveRef.current = true
-      previousTimelineGazeStartMsRef.current = gazeStartMsRef.current
       persistedEventsCsvRef.current = serializeEventsCsv([])
       setRecordingId('')
-      setEventOriginTimestampNs(0)
+      setFallbackOriginNs(0)
       removeEvents()
     }
 
@@ -92,89 +92,13 @@ export function useEventPersistence({
           return
         }
 
-        const lines = text
-          .split('\n')
-          .map((line) => line.replace(/\r$/, ''))
-          .filter((line) => line.trim().length > 0)
-
-        if (lines.length < 2) {
-          skipNextSaveRef.current = true
-          previousTimelineGazeStartMsRef.current = gazeStartMsRef.current
-          persistedEventsCsvRef.current = serializeEventsCsv([])
-          setEventOriginTimestampNs(0)
-          setEvents([])
-          return
-        }
-
-        const headers = parseCsvLine(lines[0]).map(normalizeHeaderName)
-        const col = (name: string) => headers.indexOf(name)
-
-        const idxRecordingId = col('recording id')
-        const idxType = col('type')
-        const idxTimestamp = col('timestamp [ns]')
-        const idxName = col('name')
-
-        if (idxTimestamp === -1 || idxName === -1) {
-          throw new Error(
-            `events.csv missing required columns. Found headers: ${headers.join(', ')}`,
-          )
-        }
-
-        const rawEvents = lines
-          .slice(1)
-          .map((line) => {
-            const cols = parseCsvLine(line).map((value) => value.trim())
-            const utx_timestamp_ns = Number(cols[idxTimestamp])
-            const name = cols[idxName] ?? ''
-
-            if (!name || !Number.isFinite(utx_timestamp_ns)) {
-              return null
-            }
-
-            return {
-              recording_id: cols[idxRecordingId] ?? '',
-              type: cols[idxType] ?? '',
-              name,
-              timestamp_ns: utx_timestamp_ns,
-              utx_timestamp_ns,
-            }
-          })
-          .filter((event): event is AnnotationEvent => event !== null)
-          .sort((a, b) => {
-            const rankDifference =
-              getPinnedEventSortRank(a.name) - getPinnedEventSortRank(b.name)
-
-            if (rankDifference !== 0) {
-              return rankDifference
-            }
-
-            return a.timestamp_ns - b.timestamp_ns
-          })
-
-        setRecordingId(rawEvents[0]?.recording_id ?? '')
-
-        const recordingBeginEvent = rawEvents.find(
-          (event) => event.name === 'recording.begin',
-        )
-        const originTimestamp = recordingBeginEvent
-          ? recordingBeginEvent.timestamp_ns
-          : (rawEvents[0]?.timestamp_ns ?? 0)
-        const gazeStartOffsetNs =
-          gazeStartMsRef.current * NANOSECONDS_PER_MILLISECOND
-
-        const normalizedEvents = rawEvents.map((event) => ({
-          ...event,
-          timestamp_ns: Math.max(
-            event.timestamp_ns - originTimestamp + gazeStartOffsetNs,
-            0,
-          ),
-        }))
-
+        const parsed = parseEventsCsv(text)
         skipNextSaveRef.current = true
-        previousTimelineGazeStartMsRef.current = gazeStartMsRef.current
-        persistedEventsCsvRef.current = serializeEventsCsv(rawEvents)
-        setEventOriginTimestampNs(originTimestamp)
-        setEvents(normalizedEvents)
+        persistedEventsCsvRef.current = serializeEventsCsv(parsed.events)
+        setRecordingId(parsed.recordingId)
+        setFallbackOriginNs(parsed.fallbackOriginNs)
+        // The positioning effect below places them on the timeline.
+        setEvents(parsed.events)
       } catch (error) {
         if (!cancelled) {
           const nextError =
@@ -183,9 +107,8 @@ export function useEventPersistence({
               : new Error('Failed to load events.csv')
           setLoadError(nextError)
           setRecordingId('')
-          setEventOriginTimestampNs(0)
+          setFallbackOriginNs(0)
           skipNextSaveRef.current = true
-          previousTimelineGazeStartMsRef.current = gazeStartMsRef.current
           persistedEventsCsvRef.current = serializeEventsCsv([])
           setEvents([])
           console.error('Failed to load events.csv:', nextError)
@@ -202,33 +125,17 @@ export function useEventPersistence({
     return () => {
       cancelled = true
     }
-  }, [
-    eventsFile,
-    removeEvents,
-    setEventOriginTimestampNs,
-    setEvents,
-    setRecordingId,
-  ])
+  }, [eventsFile, removeEvents, setEvents, setRecordingId])
 
+  // Timeline positions follow the gaze clock. Recompute them from the saved
+  // Neon timestamps when events load or the gaze origin, gaze start time or
+  // drift changes. The Neon timestamps, and so events.csv, stay as they are.
   React.useEffect(() => {
-    const previousGazeStartMs = previousTimelineGazeStartMsRef.current
-    const deltaNs =
-      (gazeStartMs - previousGazeStartMs) * NANOSECONDS_PER_MILLISECOND
-
-    if (deltaNs === 0 || events.length === 0) {
-      previousTimelineGazeStartMsRef.current = gazeStartMs
-      return
+    const positioned = positionEvents(events, timeMap)
+    if (positioned !== events) {
+      setEvents(positioned)
     }
-
-    skipNextSaveRef.current = true
-    setEvents(
-      events.map((event) => ({
-        ...event,
-        timestamp_ns: Math.max(event.timestamp_ns + deltaNs, 0),
-      })),
-    )
-    previousTimelineGazeStartMsRef.current = gazeStartMs
-  }, [events, gazeStartMs, setEvents])
+  }, [events, setEvents, timeMap])
 
   React.useEffect(() => {
     if (!eventsDirectoryHandle) {
